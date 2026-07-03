@@ -223,3 +223,123 @@ where
         delay.delay_us(200_000);
     }
 }
+
+/// Async variants of the delay- and SPI-bound interface methods.
+///
+/// These mirror the blocking [`wait_until_idle_with_cmd`] / [`reset`] /
+/// [`data`] / [`data_inverted`] but `.await` instead of busy-blocking the CPU:
+/// the BUSY-pin wait yields between polls, and the large framebuffer transfers
+/// use the async SPI (DMA) write so the executor is free to run other tasks
+/// (e.g. a CAN receiver) during the multi-second refresh. The small status
+/// `cmd` write inside the wait loop is reused as-is (negligible), which is why
+/// this block also requires the blocking `SpiDevice` + `DelayNs` bounds.
+impl<SPI, BUSY, DC, RST, DELAY, const SINGLE_BYTE_WRITE: bool>
+    DisplayInterface<SPI, BUSY, DC, RST, DELAY, SINGLE_BYTE_WRITE>
+where
+    SPI: SpiDevice + embedded_hal_async::spi::SpiDevice,
+    BUSY: InputPin,
+    DC: OutputPin,
+    RST: OutputPin,
+    DELAY: DelayNs + embedded_hal_async::delay::DelayNs,
+{
+    /// Async variant of [`wait_until_idle`]: plain BUSY-pin poll, for panels
+    /// that don't need a status command to probe the pin (e.g. SSD168x).
+    pub(crate) async fn wait_until_idle_async(&mut self, delay: &mut DELAY, is_busy_low: bool) {
+        while self.is_busy(is_busy_low) {
+            if self.delay_us > 0 {
+                embedded_hal_async::delay::DelayNs::delay_us(delay, self.delay_us).await;
+            }
+        }
+    }
+
+    /// Async variant of [`data_x_times`]: streams the repeated byte over the
+    /// async (DMA) SPI via a stack chunk, yielding per chunk.
+    pub(crate) async fn data_x_times_async(
+        &mut self,
+        spi: &mut SPI,
+        val: u8,
+        repetitions: u32,
+    ) -> Result<(), SPI::Error> {
+        let _ = self.dc.set_high();
+        let chunk = [val; 128];
+        let mut remaining = repetitions as usize;
+        while remaining > 0 {
+            let count = remaining.min(chunk.len());
+            embedded_hal_async::spi::SpiDevice::write(spi, &chunk[..count]).await?;
+            remaining -= count;
+        }
+        Ok(())
+    }
+
+    /// Async variant of [`wait_until_idle_with_cmd`].
+    pub(crate) async fn wait_until_idle_with_cmd_async<T: Command>(
+        &mut self,
+        spi: &mut SPI,
+        delay: &mut DELAY,
+        is_busy_low: bool,
+        status_command: T,
+    ) -> Result<(), SPI::Error> {
+        self.cmd(spi, status_command)?;
+        if self.delay_us > 0 {
+            embedded_hal_async::delay::DelayNs::delay_us(delay, self.delay_us).await;
+        }
+        while self.is_busy(is_busy_low) {
+            self.cmd(spi, status_command)?;
+            if self.delay_us > 0 {
+                embedded_hal_async::delay::DelayNs::delay_us(delay, self.delay_us).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Async variant of [`reset`].
+    pub(crate) async fn reset_async(
+        &mut self,
+        delay: &mut DELAY,
+        initial_delay: u32,
+        duration: u32,
+    ) {
+        let _ = self.rst.set_high();
+        embedded_hal_async::delay::DelayNs::delay_us(delay, initial_delay).await;
+        let _ = self.rst.set_low();
+        embedded_hal_async::delay::DelayNs::delay_us(delay, duration).await;
+        let _ = self.rst.set_high();
+        embedded_hal_async::delay::DelayNs::delay_us(delay, 200_000).await;
+    }
+
+    /// Async variant of [`data`]: sends a data block over the async (DMA) SPI,
+    /// yielding to the executor while the transfer runs.
+    pub(crate) async fn data_async(
+        &mut self,
+        spi: &mut SPI,
+        data: &[u8],
+    ) -> Result<(), SPI::Error> {
+        let _ = self.dc.set_high();
+        if SINGLE_BYTE_WRITE {
+            for val in data.iter().copied() {
+                embedded_hal_async::spi::SpiDevice::write(spi, &[val]).await?;
+            }
+        } else {
+            embedded_hal_async::spi::SpiDevice::write(spi, data).await?;
+        }
+        Ok(())
+    }
+
+    /// Async variant of [`data_inverted`]: streams the bitwise-NOT of `data`
+    /// over the async (DMA) SPI via a stack chunk, yielding per chunk.
+    pub(crate) async fn data_inverted_async(
+        &mut self,
+        spi: &mut SPI,
+        data: &[u8],
+    ) -> Result<(), SPI::Error> {
+        let _ = self.dc.set_high();
+        let mut chunk = [0u8; 256];
+        for source in data.chunks(chunk.len()) {
+            for (index, &byte) in source.iter().enumerate() {
+                chunk[index] = !byte;
+            }
+            embedded_hal_async::spi::SpiDevice::write(spi, &chunk[..source.len()]).await?;
+        }
+        Ok(())
+    }
+}
