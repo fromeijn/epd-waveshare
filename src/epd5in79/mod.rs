@@ -68,6 +68,25 @@ const HALF_BYTES_PER_ROW: usize = 50;
 /// Bytes per RAM plane per controller half
 const HALF_PLANE_BYTES: u32 = HALF_BYTES_PER_ROW as u32 * HEIGHT;
 
+/// Full refresh (mode 1), reloading temperature + OTP LUT.
+const CTRL2_FULL_OTP: u8 = 0xF7;
+/// Differential refresh (mode 2), reloading temperature + OTP LUT.
+const CTRL2_PARTIAL_OTP: u8 = 0xFF;
+// Deliberately no "display without reloading the LUT" pair (0xC7 / 0xCF): the
+// waveform such a load leaves resident is the mode-1 one, and displaying it in
+// mode 2 was measured at 2.045 s per refresh against 0.715 s, with a visible
+// blink. Bit 3 has to be set in the very byte that loads the waveform, which is
+// why the reference driver never separates the two for a differential update.
+
+/// Copy `src` into `dst` bitwise-complemented. `dst` is a reused scratch row
+/// buffer, so only its first `src.len()` bytes are written.
+fn invert_into(dst: &mut [u8; HALF_BYTES_PER_ROW], src: &[u8]) {
+    debug_assert_eq!(src.len(), HALF_BYTES_PER_ROW);
+    for (out, byte) in dst.iter_mut().zip(src) {
+        *out = !byte;
+    }
+}
+
 /// Epd5in79 driver
 pub struct Epd5in79<SPI, BUSY, DC, RST, DELAY> {
     /// Connection Interface
@@ -191,12 +210,12 @@ where
         // Windowed partial updates are possible (see the reference C driver)
         // but not implemented; note its spanning-both-halves branch has an
         // off-by-one (slave data taken from byte 50 instead of the shared
-        // byte 49). Use `display_partial` for full-window quick refreshes.
+        // byte 49). Use `display_refresh_all` for full-window quick refreshes.
         unimplemented!();
     }
 
     fn display_frame(&mut self, spi: &mut SPI, delay: &mut DELAY) -> Result<(), SPI::Error> {
-        self.trigger_refresh(spi, delay, 0xF7)
+        self.trigger_refresh(spi, delay, CTRL2_FULL_OTP)
     }
 
     fn update_and_display_frame(
@@ -207,8 +226,9 @@ where
     ) -> Result<(), SPI::Error> {
         self.update_frame(spi, buffer, delay)?;
         self.display_frame(spi, delay)?;
-        // Establish the old-RAM baseline (EPD_5in79_Display_Base) so
-        // subsequent `display_partial` calls diff against this frame.
+        // Leave the old RAM holding this frame, as EPD_5in79_Display_Base does.
+        // Nothing in this driver reads it back — `display_refresh_all` overwrites
+        // it — but it keeps the trait method faithful to the reference driver.
         self.write_plane(
             spi,
             Command::WriteRamOldMaster,
@@ -228,7 +248,7 @@ where
             Command::WriteRamOldSlave,
             0x00,
         )?;
-        self.trigger_refresh(spi, delay, 0xF7)?;
+        self.trigger_refresh(spi, delay, CTRL2_FULL_OTP)?;
         Ok(())
     }
 
@@ -274,28 +294,25 @@ where
     RST: OutputPin,
     DELAY: DelayNs,
 {
-    /// Full-window partial (differential, quick) refresh (~0.5 s).
+    /// Quick (differential) refresh that drives **every** pixel, ~0.7 s.
     ///
-    /// The new frame is written to the B/W RAM only; the controller uses its
-    /// factory OTP differential waveform (update mode 0xFF) to transition just
-    /// the pixels that differ from the old RAM. Afterwards the old RAM is
-    /// rewritten with this frame (GxEPD2 semantics), so every partial diffs
-    /// against the immediately previous frame. Run a normal full refresh
-    /// periodically to clear accumulated ghosting.
+    /// The controller's differential waveform only transitions pixels that differ
+    /// between the old plane (0x26/0xA6) and the new one (0x24/0xA4), so a plain
+    /// differential refresh leaves unchanged content undriven and it fades. No
+    /// register changes that — the selection rule is the RAM comparison itself.
+    /// Writing the *inverse* of the frame into the old plane makes every pixel
+    /// differ, so every pixel gets driven.
     ///
-    /// Requires a prior [`update_and_display_frame`](WaveshareDisplay::update_and_display_frame)
-    /// (or [`clear_frame`](WaveshareDisplay::clear_frame)) to have established
-    /// the old-RAM baseline.
+    /// Still update mode 0xFF, so it costs a quick refresh rather than a full one
+    /// (~2 s) and avoids mode 1's multi-pass black/white flash. Each pixel does
+    /// get one full transition to its target level, so the pass is somewhat
+    /// visible.
     ///
-    /// Tuning knobs if the panel misbehaves on hardware:
-    /// - Border flash/darkening: the `BorderWaveformControl` = 0x80 here is
-    ///   taken from GxEPD2 (the Waveshare partial path doesn't set it); try
-    ///   dropping it.
-    /// - Dirty diffs: try `DisplayUpdateControl1` = `[0x00, 0x10]` before the
-    ///   refresh (GxEPD2 sets it for partials), or drop the trailing old-RAM
-    ///   write to diff against the last full refresh instead (Waveshare
-    ///   semantics).
-    pub fn display_partial(
+    /// Leaves the old plane holding the inverse of `buffer`, which is harmless
+    /// because every refresh this driver offers overwrites it before reading it:
+    /// this method with the next inverse, and
+    /// [`update_frame`](WaveshareDisplay::update_frame) with zeroes.
+    pub fn display_refresh_all(
         &mut self,
         spi: &mut SPI,
         buffer: &[u8],
@@ -303,14 +320,14 @@ where
     ) -> Result<(), SPI::Error> {
         self.wait_until_idle(spi, delay)?;
         self.cmd_with_data(spi, Command::BorderWaveformControl, &[0x80])?;
-        self.write_plane(spi, Command::WriteRamMaster, Command::WriteRamSlave, buffer)?;
-        self.trigger_refresh(spi, delay, 0xFF)?;
-        self.write_plane(
+        self.write_plane_inverted(
             spi,
             Command::WriteRamOldMaster,
             Command::WriteRamOldSlave,
             buffer,
         )?;
+        self.write_plane(spi, Command::WriteRamMaster, Command::WriteRamSlave, buffer)?;
+        self.trigger_refresh(spi, delay, CTRL2_PARTIAL_OTP)?;
         Ok(())
     }
 
@@ -361,6 +378,33 @@ where
         Ok(())
     }
 
+    /// Like [`Self::write_plane`], but writes the bitwise complement of the
+    /// framebuffer. Used to make every pixel differ from the frame about to be
+    /// displayed, so the differential waveform drives all of them.
+    fn write_plane_inverted(
+        &mut self,
+        spi: &mut SPI,
+        master: Command,
+        slave: Command,
+        buffer: &[u8],
+    ) -> Result<(), SPI::Error> {
+        debug_assert_eq!(buffer.len(), buffer_len(WIDTH as usize, HEIGHT as usize));
+        let mut inverted = [0u8; HALF_BYTES_PER_ROW];
+        self.set_ram_counters(spi)?;
+        self.command(spi, master)?;
+        for row in buffer.chunks_exact(BYTES_PER_ROW) {
+            invert_into(&mut inverted, &row[..HALF_BYTES_PER_ROW]);
+            self.interface.data(spi, &inverted)?;
+        }
+        self.set_ram_counters(spi)?;
+        self.command(spi, slave)?;
+        for row in buffer.chunks_exact(BYTES_PER_ROW) {
+            invert_into(&mut inverted, &row[HALF_BYTES_PER_ROW - 1..]);
+            self.interface.data(spi, &inverted)?;
+        }
+        Ok(())
+    }
+
     /// Fill one RAM plane of both halves with a constant byte.
     fn fill_plane(
         &mut self,
@@ -378,8 +422,8 @@ where
         Ok(())
     }
 
-    /// Run the update sequence selected by `ctrl2` (0xF7 full, 0xFF partial)
-    /// and wait for it to finish.
+    /// Run the update sequence selected by `ctrl2` (see
+    /// [`Command::DisplayUpdateControl2`]) and wait for it to finish.
     fn trigger_refresh(
         &mut self,
         spi: &mut SPI,
@@ -399,7 +443,7 @@ where
 /// Async variants of the methods that wait on the panel's BUSY pin.
 ///
 /// These behave exactly like their blocking counterparts on the
-/// [`WaveshareDisplay`] trait / the inherent [`display_partial`], but `.await`
+/// [`WaveshareDisplay`] trait / the inherent [`display_refresh_all`], but `.await`
 /// the BUSY-pin wait and stream the framebuffer over the async (DMA) SPI, so
 /// the caller's async executor can run other tasks (e.g. a CAN receiver)
 /// during the refresh. Requires a delay that is both a blocking and an async
@@ -511,6 +555,31 @@ where
         Ok(())
     }
 
+    /// Async variant of the private `write_plane_inverted`.
+    async fn write_plane_inverted_async(
+        &mut self,
+        spi: &mut SPI,
+        master: Command,
+        slave: Command,
+        buffer: &[u8],
+    ) -> Result<(), SPI::Error> {
+        debug_assert_eq!(buffer.len(), buffer_len(WIDTH as usize, HEIGHT as usize));
+        let mut inverted = [0u8; HALF_BYTES_PER_ROW];
+        self.set_ram_counters(spi)?;
+        self.command(spi, master)?;
+        for row in buffer.chunks_exact(BYTES_PER_ROW) {
+            invert_into(&mut inverted, &row[..HALF_BYTES_PER_ROW]);
+            self.interface.data_async(spi, &inverted).await?;
+        }
+        self.set_ram_counters(spi)?;
+        self.command(spi, slave)?;
+        for row in buffer.chunks_exact(BYTES_PER_ROW) {
+            invert_into(&mut inverted, &row[HALF_BYTES_PER_ROW - 1..]);
+            self.interface.data_async(spi, &inverted).await?;
+        }
+        Ok(())
+    }
+
     /// Async variant of the private `fill_plane`.
     async fn fill_plane_async(
         &mut self,
@@ -564,8 +633,9 @@ where
             0x00,
         )
         .await?;
-        self.trigger_refresh_async(spi, delay, 0xF7).await?;
-        // Establish the old-RAM baseline for subsequent partial refreshes.
+        self.trigger_refresh_async(spi, delay, CTRL2_FULL_OTP)
+            .await?;
+        // Leave the old RAM holding this frame, as EPD_5in79_Display_Base does.
         self.write_plane_async(
             spi,
             Command::WriteRamOldMaster,
@@ -576,8 +646,8 @@ where
         Ok(())
     }
 
-    /// Async variant of [`display_partial`](Self::display_partial).
-    pub async fn display_partial_async(
+    /// Async variant of [`display_refresh_all`](Self::display_refresh_all).
+    pub async fn display_refresh_all_async(
         &mut self,
         spi: &mut SPI,
         buffer: &[u8],
@@ -585,16 +655,17 @@ where
     ) -> Result<(), SPI::Error> {
         self.wait_until_idle_async(delay).await;
         self.cmd_with_data(spi, Command::BorderWaveformControl, &[0x80])?;
-        self.write_plane_async(spi, Command::WriteRamMaster, Command::WriteRamSlave, buffer)
-            .await?;
-        self.trigger_refresh_async(spi, delay, 0xFF).await?;
-        self.write_plane_async(
+        self.write_plane_inverted_async(
             spi,
             Command::WriteRamOldMaster,
             Command::WriteRamOldSlave,
             buffer,
         )
         .await?;
+        self.write_plane_async(spi, Command::WriteRamMaster, Command::WriteRamSlave, buffer)
+            .await?;
+        self.trigger_refresh_async(spi, delay, CTRL2_PARTIAL_OTP)
+            .await?;
         Ok(())
     }
 }
@@ -611,6 +682,35 @@ mod tests {
         assert_eq!(buffer_len(WIDTH as usize, HEIGHT as usize), 26_928);
         assert_eq!(BYTES_PER_ROW, 99);
         assert_eq!(HALF_PLANE_BYTES, 13_600);
+    }
+
+    #[test]
+    fn refresh_bytes_are_the_reference_driver_s() {
+        // Both refreshes reload temperature (bit 5) and the OTP LUT (bit 4), and
+        // both display (bit 2); only the differential one sets mode 2 (bit 3).
+        // Displaying *without* the reload (0xC7 / 0xCF) was measured to run the
+        // full-refresh waveform over the differential pixel set — see the
+        // comment on these constants.
+        assert_eq!(CTRL2_FULL_OTP, 0xF7);
+        assert_eq!(CTRL2_PARTIAL_OTP, 0xFF);
+        for ctrl2 in [CTRL2_FULL_OTP, CTRL2_PARTIAL_OTP] {
+            assert_eq!(ctrl2 & 0x34, 0x34);
+        }
+        assert_eq!(CTRL2_FULL_OTP & 0x08, 0x00);
+        assert_eq!(CTRL2_PARTIAL_OTP & 0x08, 0x08);
+    }
+
+    #[test]
+    fn inverted_plane_flips_every_bit() {
+        // `display_refresh_all` relies on this making every pixel differ from the
+        // frame, which is what gets the differential waveform to drive all of them.
+        let row: [u8; HALF_BYTES_PER_ROW] = core::array::from_fn(|i| i as u8);
+        let mut inverted = [0u8; HALF_BYTES_PER_ROW];
+        invert_into(&mut inverted, &row);
+        for (i, (plain, flipped)) in row.iter().zip(&inverted).enumerate() {
+            assert_eq!(plain & flipped, 0, "byte {i} shares a set bit");
+            assert_eq!(plain | flipped, 0xFF, "byte {i} leaves a bit clear");
+        }
     }
 
     #[test]

@@ -40,7 +40,28 @@ pub(crate) enum Command {
     DisplayUpdateControl1 = 0x21,
 
     /// Display update control 2: selects the update sequence for
-    /// MasterActivation. 0xF7 full, 0xC7 fast, 0xFF partial/differential.
+    /// MasterActivation.
+    ///
+    /// Bitfield (SSD168x): `[7] enable analog, [6] enable clock,
+    /// [5] load temperature, [4] load LUT from OTP, [3] display mode 2
+    /// (differential), [2] display, [1] disable analog, [0] disable clock`.
+    ///
+    /// Values used by the reference driver (`EPD_5in79.c`):
+    ///
+    /// | Value  | Reference name             | Meaning                          |
+    /// |--------|----------------------------|----------------------------------|
+    /// | `0xF7` | `TurnOnDisplay`            | full refresh (mode 1), loads temperature + OTP LUT |
+    /// | `0xFF` | `TurnOnDisplay_Partial`    | differential refresh (mode 2), loads temperature + OTP LUT |
+    /// | `0xC7` | `TurnOnDisplay_Fast`       | full refresh (mode 1), keeps the loaded LUT and voltages |
+    /// | `0xCF` | `TurnOnDisplay_4GRAY`      | mode 2, keeps LUT and voltages (used with a custom 4-gray LUT) |
+    /// | `0xB1` | `Init_Fast`                | read the sensor, load the OTP LUT, no display |
+    /// | `0x91` | `Init_Fast`                | load the OTP LUT without re-reading the sensor |
+    /// | `0xC0` | `Display_Partial`          | power up analog + clock only, no display |
+    ///
+    /// Only `0xF7` and `0xFF` are used here. Note that `0xCF` is the reference
+    /// driver's 4-gray sequence, not a drop-in "differential without reload":
+    /// pairing it with a `0xB1`/`0x91` load runs the mode-1 waveform over the
+    /// differential pixel set, measured at 2.045 s against 0.715 s.
     DisplayUpdateControl2 = 0x22,
 
     /// Write B/W "new" RAM, master (left) half.
